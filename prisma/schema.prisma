@@ -1,0 +1,117 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum IdempotencyStatus {
+  PROCESSING
+  COMPLETED
+}
+
+enum TransactionStatus {
+  COMPLETED
+  OTP_REQUIRED
+  FLAGGED
+  FAILED
+}
+
+enum LedgerType {
+  DEBIT
+  CREDIT
+}
+
+enum RiskFlagStatus {
+  PENDING
+  SAFE
+  FRAUD
+}
+
+model Wallet {
+  id          String   @id @default(uuid())
+  name        String
+  phone       String   @unique
+  balance     Decimal  @default(0) @db.Decimal(18, 2)
+  avgTxAmount Decimal  @default(0) @db.Decimal(18, 2)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  sentTransactions     Transaction[] @relation("Sender")
+  receivedTransactions Transaction[] @relation("Receiver")
+  ledgerEntries        LedgerEntry[]
+}
+
+model IdempotencyKey {
+  id          String            @id @default(uuid())
+  key         String            @unique
+  requestHash String
+  status      IdempotencyStatus @default(PROCESSING)
+  response    Json?
+  statusCode  Int?
+  createdAt   DateTime          @default(now())
+  updatedAt   DateTime          @updatedAt
+}
+
+model Transaction {
+  id           String            @id @default(uuid())
+  senderId     String
+  receiverId   String
+  amount       Decimal           @db.Decimal(18, 2)
+  status       TransactionStatus
+  riskScore    Int               @default(0)
+  riskReasons  String[]          @default([])
+  deviceId     String?
+  ipAddress    String?
+  auditHash    String?
+  apiLatency   Int?
+  otpHash      String?
+  otpExpiresAt DateTime?
+  otpAttempts  Int               @default(0)
+  createdAt    DateTime          @default(now())
+  updatedAt    DateTime          @updatedAt
+
+  sender   Wallet @relation("Sender", fields: [senderId], references: [id])
+  receiver Wallet @relation("Receiver", fields: [receiverId], references: [id])
+
+  ledgerEntries LedgerEntry[]
+  riskFlag      RiskFlag?
+
+  @@index([senderId, createdAt])
+  @@index([receiverId])
+  @@index([status, createdAt])
+}
+
+model LedgerEntry {
+  id            String     @id @default(uuid())
+  transactionId String
+  walletId      String
+  type          LedgerType
+  amount        Decimal    @db.Decimal(18, 2)
+  balanceBefore Decimal    @db.Decimal(18, 2)
+  balanceAfter  Decimal    @db.Decimal(18, 2)
+  createdAt     DateTime   @default(now())
+
+  transaction Transaction @relation(fields: [transactionId], references: [id])
+  wallet      Wallet      @relation(fields: [walletId], references: [id])
+
+  @@unique([transactionId, type])
+  @@index([walletId, createdAt])
+}
+
+model RiskFlag {
+  id            String         @id @default(uuid())
+  transactionId String         @unique
+  reasons       String[]
+  score         Int
+  status        RiskFlagStatus @default(PENDING)
+  reviewedAt    DateTime?
+  createdAt     DateTime       @default(now())
+  updatedAt     DateTime       @updatedAt
+
+  transaction Transaction @relation(fields: [transactionId], references: [id])
+
+  @@index([status])
+}
