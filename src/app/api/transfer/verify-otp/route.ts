@@ -3,6 +3,7 @@ import { timingSafeEqual } from "node:crypto";
 import { z } from "zod";
 
 import { sha256 } from "@/lib/hash";
+import { requireAccount, ensureWalletAccess } from "@/lib/auth";
 import {
   executeAtomicTransfer,
   runAtomic,
@@ -22,6 +23,7 @@ export async function POST(request: NextRequest) {
   const startedAt = Date.now();
 
   try {
+    const actor = await requireAccount(request);
     const body = await request.json().catch(() => null);
     const parsed = otpSchema.safeParse(body);
 
@@ -48,6 +50,8 @@ export async function POST(request: NextRequest) {
           "Transaction not found."
         );
       }
+
+      ensureWalletAccess(actor, transaction.senderId);
 
       // Prevent repeated OTP verification from
       // executing the same payment twice.

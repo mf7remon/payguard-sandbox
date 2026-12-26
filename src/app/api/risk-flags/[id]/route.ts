@@ -1,6 +1,7 @@
 
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
+import { requireOperator } from "@/lib/auth";
 
 import {
   runAtomic,
@@ -20,6 +21,7 @@ export async function PATCH(
   }
 ) {
   try {
+    await requireOperator(request);
     const { id } = await context.params;
 
     const body = await request.json().catch(() => null);

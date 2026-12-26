@@ -42,6 +42,8 @@ model Wallet {
   sentTransactions     Transaction[] @relation("Sender")
   receivedTransactions Transaction[] @relation("Receiver")
   ledgerEntries        LedgerEntry[]
+  openingBalance Decimal @default(0) @db.Decimal(18, 2)
+  account Account?
 }
 
 model IdempotencyKey {
@@ -114,4 +116,33 @@ model RiskFlag {
   transaction Transaction @relation(fields: [transactionId], references: [id])
 
   @@index([status])
+}
+enum AccountRole {
+  OPERATOR
+  CUSTOMER
+}
+
+model Account {
+  id           String      @id @default(uuid())
+  name         String
+  email        String      @unique
+  passwordHash String
+  role         AccountRole @default(CUSTOMER)
+  walletId     String?     @unique
+  wallet       Wallet?     @relation(fields: [walletId], references: [id], onDelete: SetNull)
+  createdAt    DateTime    @default(now())
+  updatedAt    DateTime    @updatedAt
+  sessions     AuthSession[]
+}
+
+model AuthSession {
+  id        String   @id @default(uuid())
+  tokenHash String   @unique
+  accountId String
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+  account   Account  @relation(fields: [accountId], references: [id], onDelete: Cascade)
+
+  @@index([accountId])
+  @@index([expiresAt])
 }

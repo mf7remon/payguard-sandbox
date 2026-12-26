@@ -4,6 +4,7 @@ import { z } from "zod";
 
 import { evaluateRisk } from "@/lib/risk-engine";
 import { sha256 } from "@/lib/hash";
+import { requireAccount, ensureWalletAccess } from "@/lib/auth";
 import {
   executeAtomicTransfer,
   withIdempotency,
@@ -33,9 +34,10 @@ export async function POST(request: NextRequest) {
   const startedAt = Date.now();
 
   try {
+    const actor = await requireAccount(request);
     const key = request.headers.get("Idempotency-Key");
 
-    if (!key) {
+    if (!key || key.length > 128) {
       throw new PaymentError(
         400,
         "Idempotency-Key header is required."
@@ -57,9 +59,11 @@ export async function POST(request: NextRequest) {
     }
 
     const input = parsed.data;
+    ensureWalletAccess(actor, input.senderId);
+    const scopedKey = sha256(actor.id + ":" + key);
 
     const result = await withIdempotency(
-      key,
+      scopedKey,
       rawBody,
       async (tx) => {
         if (input.senderId === input.receiverId) {

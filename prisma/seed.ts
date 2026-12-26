@@ -46,7 +46,7 @@ async function main() {
     await prisma.wallet.upsert({
       where: { id: wallet.id },
       update: {},
-      create: wallet,
+      create: { ...wallet, openingBalance: wallet.balance },
     });
   }
 
