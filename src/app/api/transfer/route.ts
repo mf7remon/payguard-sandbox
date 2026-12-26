@@ -4,7 +4,7 @@ import { z } from "zod";
 
 import { evaluateRisk } from "@/lib/risk-engine";
 import { sha256 } from "@/lib/hash";
-import { requireAccount, ensureWalletAccess } from "@/lib/auth";
+import { requireAccount, ensureWalletAccess, customerRiskSignals } from "@/lib/auth";
 import {
   executeAtomicTransfer,
   withIdempotency,
@@ -13,7 +13,7 @@ import {
 
 export const runtime = "nodejs";
 
-const transferSchema = z.object({
+const customerTransferSchema = z.object({
   senderId: z.string().min(1),
   receiverId: z.string().min(1),
   amount: z
@@ -25,6 +25,10 @@ const transferSchema = z.object({
         Number(value.toFixed(2)) === value,
       "Amount must have at most two decimal places."
     ),
+});
+
+// Only an authenticated operator may supply simulated risk signals.
+const operatorSimulationSchema = z.object({
   deviceId: z.string().min(1).max(200),
   ipAddress: z.string().min(1).max(100),
   simulatedTime: z.string().datetime().optional(),
@@ -45,7 +49,7 @@ export async function POST(request: NextRequest) {
     }
 
     const rawBody = await request.json().catch(() => null);
-    const parsed = transferSchema.safeParse(rawBody);
+    const parsed = customerTransferSchema.safeParse(rawBody);
 
     if (!parsed.success) {
       return NextResponse.json(
@@ -60,6 +64,23 @@ export async function POST(request: NextRequest) {
 
     const input = parsed.data;
     ensureWalletAccess(actor, input.senderId);
+    const isOperator = actor.role === "OPERATOR";
+    // Customer-supplied deviceId, ipAddress and simulatedTime (including any
+    // other unknown fields) never influence the server's risk decision.
+    let signals: { deviceId: string; ipAddress: string; timestamp: Date; signalMode: "CUSTOMER_SESSION" | "SIMULATED" };
+    if (isOperator) {
+      const simulation = operatorSimulationSchema.safeParse(rawBody);
+      if (!simulation.success) throw new PaymentError(400, "Invalid operator simulation settings.");
+      signals = {
+        deviceId: simulation.data.deviceId,
+        ipAddress: simulation.data.ipAddress,
+        timestamp: simulation.data.simulatedTime ? new Date(simulation.data.simulatedTime) : new Date(startedAt),
+        signalMode: "SIMULATED",
+      };
+    } else {
+      signals = { ...customerRiskSignals(request), timestamp: new Date(startedAt), signalMode: "CUSTOMER_SESSION" };
+    }
+    // Hash the submitted body, not the changing server timestamp, for safe retries.
     const scopedKey = sha256(actor.id + ":" + key);
 
     const result = await withIdempotency(
@@ -95,11 +116,7 @@ export async function POST(request: NextRequest) {
         const risk = await evaluateRisk(tx, {
           senderId: input.senderId,
           amount: input.amount,
-          deviceId: input.deviceId,
-          ipAddress: input.ipAddress,
-          timestamp: input.simulatedTime
-            ? new Date(input.simulatedTime)
-            : new Date(),
+          ...signals,
         });
 
         const requiresOtp =
@@ -120,8 +137,8 @@ export async function POST(request: NextRequest) {
                 : "OTP_REQUIRED",
             riskScore: risk.score,
             riskReasons: risk.reasons,
-            deviceId: input.deviceId,
-            ipAddress: input.ipAddress,
+            deviceId: signals.deviceId,
+            ipAddress: signals.ipAddress,
             otpHash: demoOtp ? sha256(demoOtp) : null,
             otpExpiresAt: demoOtp
               ? new Date(Date.now() + 5 * 60 * 1000)

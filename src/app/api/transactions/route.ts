@@ -1,80 +1,48 @@
 import { NextRequest, NextResponse } from "next/server";
 import { Prisma } from "@/generated/prisma/client";
 import { prisma } from "@/lib/prisma";
-import { generateAuditHash } from "@/lib/hash";
 import { authError, requireAccount } from "@/lib/auth";
-import { PaymentError } from "@/lib/ledger";
-
-export const runtime = "nodejs";
-export const dynamic = "force-dynamic";
-export async function GET(request: NextRequest) {
-  try {
-    const actor = await requireAccount(request);
-    const operator = actor.role === "OPERATOR";
-    if (!operator && !actor.walletId) throw new PaymentError(403, "Wallet is not linked to this account.");
-    const walletScope: Prisma.WalletWhereInput = operator ? {} : { id: actor.walletId! };
-    const scope: Prisma.TransactionWhereInput = operator ? {} : {
-      OR: [{ senderId: actor.walletId! }, { receiverId: actor.walletId! }],
-    };
-    const status = request.nextUrl.searchParams.get("status") ?? "ALL";
-    const search = request.nextUrl.searchParams.get("search")?.trim().toLowerCase() ?? "";
-    if (!["ALL", "COMPLETED", "OTP_REQUIRED", "FLAGGED", "FAILED"].includes(status)) throw new PaymentError(400, "Invalid transaction status.");
-    const [wallets, directory, transactions, groups, flaggedVolume, latency] = await Promise.all([
-      prisma.wallet.findMany({ where: walletScope, orderBy: { name: "asc" } }),
-      prisma.wallet.findMany({ orderBy: { name: "asc" }, select: { id: true, name: true, phone: true } }),
-      prisma.transaction.findMany({
-        where: scope, orderBy: { createdAt: "desc" }, take: 100,
-        include: {
-          sender: { select: { id: true, name: true, phone: true } },
-          receiver: { select: { id: true, name: true, phone: true } },
-          riskFlag: true,
-          ledgerEntries: operator ? true : { where: { walletId: actor.walletId! } },
-        },
-      }),
-      prisma.transaction.groupBy({ where: scope, by: ["status"], _count: { _all: true } }),
-      prisma.transaction.aggregate({ where: { ...scope, status: "FLAGGED" }, _sum: { amount: true } }),
-      prisma.transaction.aggregate({ where: scope, _avg: { apiLatency: true } }),
+import { scopedTransactions, transactionRows, walletView, refSelect, newest } from "@/lib/query-lists";
+export const runtime="nodejs";
+export const dynamic="force-dynamic";
+export async function GET(request:NextRequest){
+  try{
+    const actor=await requireAccount(request),operator=actor.role==="OPERATOR",scope=scopedTransactions(actor);
+    const p=request.nextUrl.searchParams,ids=[p.get("sender"),p.get("receiver")].filter((v):v is string=>!!v&&v.length<=128);
+    const tracked=p.get("tracked"),detail=p.get("detail");
+    const extraIds=[tracked,detail].filter((v):v is string=>!!v&&v.length<=128);
+    const walletScope:Prisma.WalletWhereInput=operator?{}:{id:actor.walletId!};
+    const walletOrder:Prisma.WalletOrderByWithRelationInput[]=[{name:"asc"},{id:"asc"}];
+    const [baseWallets,selectedWallets,baseDirectory,selectedDirectory,recent,extras,groups,flagged,latency,walletTotals,pendingReviews,pendingCount,releasedCount,legacyCount,fraudCount,accountGroups]=await Promise.all([
+      prisma.wallet.findMany({where:walletScope,orderBy:walletOrder,take:operator?20:1}),
+      operator&&ids.length?prisma.wallet.findMany({where:{id:{in:ids}}}):[],
+      prisma.wallet.findMany({orderBy:walletOrder,take:20,select:refSelect}),
+      ids.length?prisma.wallet.findMany({where:{id:{in:ids}},select:refSelect}):[],
+      transactionRows(actor,{},newest,0,100),
+      extraIds.length?transactionRows(actor,{id:{in:extraIds}},newest,0,2):[],
+      prisma.transaction.groupBy({where:scope,by:["status"],_count:{_all:true}}),
+      prisma.transaction.aggregate({where:{AND:[scope,{status:"FLAGGED"}]},_sum:{amount:true}}),
+      prisma.transaction.aggregate({where:scope,_avg:{apiLatency:true}}),
+      prisma.wallet.aggregate({where:walletScope,_sum:{balance:true,openingBalance:true},_count:{_all:true}}),
+      operator?transactionRows(actor,{riskFlag:{is:{status:"PENDING"}}},newest,0,5):[],
+      operator?prisma.transaction.count({where:{riskFlag:{is:{status:"PENDING"}}}}):0,
+      operator?prisma.transaction.count({where:{status:"COMPLETED",riskFlag:{is:{status:"SAFE"}}}}):0,
+      operator?prisma.transaction.count({where:{status:"FLAGGED",riskFlag:{is:{status:"SAFE"}}}}):0,
+      operator?prisma.transaction.count({where:{riskFlag:{is:{status:"FRAUD"}}}}):0,
+      operator?prisma.account.groupBy({by:["role"],_count:{_all:true}}):[],
     ]);
-    const counts = { COMPLETED: 0, OTP_REQUIRED: 0, FLAGGED: 0, FAILED: 0 };
-    for (const group of groups) counts[group.status] = group._count._all;
-    const totalTransactions = Object.values(counts).reduce((a, b) => a + b, 0);
-    const sumBalance = wallets.reduce((sum, wallet) => sum.plus(wallet.balance), new Prisma.Decimal(0));
-    const issuedDemoFunds = wallets.reduce((sum, wallet) => sum.plus(wallet.openingBalance), new Prisma.Decimal(0));
-    const formatted = transactions.map(t => ({
-      id: t.id, senderId: t.senderId, receiverId: t.receiverId, sender: t.sender, receiver: t.receiver,
-      amount: t.amount.toFixed(2), status: t.status, riskScore: t.riskScore, riskReasons: t.riskReasons,
-      deviceId: operator || t.senderId === actor.walletId ? t.deviceId : null,
-      ipAddress: operator || t.senderId === actor.walletId ? t.ipAddress : null,
-      auditHash: t.auditHash, apiLatency: t.apiLatency,
-      auditVerified: t.status === "COMPLETED" ? t.auditHash === generateAuditHash({
-        transactionId: t.id, senderId: t.senderId, receiverId: t.receiverId,
-        amount: t.amount.toFixed(2), timestamp: t.createdAt.toISOString(),
-      }) : null,
-      riskFlag: t.riskFlag, createdAt: t.createdAt.toISOString(),
-      ledgerEntries: t.ledgerEntries.map(e => ({
-        id: e.id, walletId: e.walletId, type: e.type, amount: e.amount.toFixed(2),
-        balanceBefore: e.balanceBefore.toFixed(2), balanceAfter: e.balanceAfter.toFixed(2),
-      })),
-    })).filter(t => (status === "ALL" || t.status === status) &&
-      [t.id, t.sender.name, t.sender.phone, t.receiver.name, t.receiver.phone, t.amount].join(" ").toLowerCase().includes(search));
-
-    return NextResponse.json({
-      success: true, account: actor, recipients: directory,
-      wallets: wallets.map(w => ({ id: w.id, name: w.name, phone: w.phone, balance: w.balance.toFixed(2),
-        avgTxAmount: w.avgTxAmount.toFixed(2), openingBalance: w.openingBalance.toFixed(2) })),
-      metrics: {
-        totalTransactions,
-        successRate: totalTransactions ? Number((counts.COMPLETED / totalTransactions * 100).toFixed(1)) : 0,
-        flaggedVolume: flaggedVolume._sum.amount?.toFixed(2) ?? "0.00",
-        averageApiLatency: Math.round(latency._avg.apiLatency ?? 0),
-        approved: counts.COMPLETED, blocked: counts.FLAGGED, pending: counts.OTP_REQUIRED, failed: counts.FAILED,
-        totalWalletBalance: sumBalance.toFixed(2), issuedDemoFunds: issuedDemoFunds.toFixed(2),
-      },
-      chartData: [
-        { name: "Approved", value: counts.COMPLETED }, { name: "Flagged", value: counts.FLAGGED },
-        { name: "Pending OTP", value: counts.OTP_REQUIRED }, { name: "Failed", value: counts.FAILED },
-      ],
-      transactions: formatted,
-    }, { headers: { "Cache-Control": "no-store" } });
-  } catch (error) { return authError(error); }
+    const merge=<T extends {id:string}>(a:T[],b:T[])=>Array.from(new Map([...a,...b].map(x=>[x.id,x])).values());
+    const counts={COMPLETED:0,OTP_REQUIRED:0,FLAGGED:0,FAILED:0};
+    for(const g of groups)counts[g.status]=g._count._all;
+    const accounts={CUSTOMER:0,OPERATOR:0};for(const g of accountGroups)accounts[g.role]=g._count._all;
+    const total=Object.values(counts).reduce((a,b)=>a+b,0);
+    return NextResponse.json({success:true,account:actor,
+      wallets:merge(baseWallets,selectedWallets).map(walletView),recipients:merge(baseDirectory,selectedDirectory),
+      transactions:recent,extraTransactions:extras,pendingReviews,reviewCounts:{PENDING:pendingCount,SAFE:releasedCount,LEGACY:legacyCount,FRAUD:fraudCount},accountCounts:accounts,
+      metrics:{totalTransactions:total,successRate:total?Number((counts.COMPLETED/total*100).toFixed(1)):0,flaggedVolume:flagged._sum.amount?.toFixed(2)??"0.00",
+        averageApiLatency:Math.round(latency._avg.apiLatency??0),approved:counts.COMPLETED,blocked:counts.FLAGGED,pending:counts.OTP_REQUIRED,failed:counts.FAILED,
+        totalWalletBalance:walletTotals._sum.balance?.toFixed(2)??"0.00",issuedDemoFunds:walletTotals._sum.openingBalance?.toFixed(2)??"0.00",walletCount:walletTotals._count._all},
+      chartData:[{name:"Approved",value:counts.COMPLETED},{name:"Flagged",value:counts.FLAGGED},{name:"Pending OTP",value:counts.OTP_REQUIRED},{name:"Failed",value:counts.FAILED}],
+    },{headers:{"Cache-Control":"no-store"}});
+  }catch(error){return authError(error)}
 }

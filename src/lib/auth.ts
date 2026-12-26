@@ -76,6 +76,17 @@ export function ensureWalletAccess(account: AccountIdentity, walletId: string) {
     throw new PaymentError(403, "You may send money only from your own wallet.");
   }
 }
+// Derive a non-authenticating, per-sign-in risk marker from the verified
+// HttpOnly session token. No raw cookie, session hash or client-supplied IP is stored.
+export function customerRiskSignals(request: NextRequest) {
+  const token = tokenFrom(request);
+  if (!token) throw new PaymentError(401, "Please sign in to continue.");
+  return {
+    deviceId: "session-" + sha256("payguard-risk-session:" + token).slice(0, 32),
+    ipAddress: "unverified-network",
+  };
+}
+
 export async function revokeSession(request: NextRequest) {
   const previous = tokenFrom(request);
   if (previous) await prisma.authSession.deleteMany({ where: { tokenHash: sha256(previous) } });

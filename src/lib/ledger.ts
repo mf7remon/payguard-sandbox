@@ -24,7 +24,8 @@ type DatabaseTransaction = Prisma.TransactionClient;
 
 export async function executeAtomicTransfer(
   tx: DatabaseTransaction,
-  transactionId: string
+  transactionId: string,
+  requiredStatus: "OTP_REQUIRED" | "FLAGGED" = "OTP_REQUIRED"
 ) {
   const transaction = await tx.transaction.findUnique({
     where: { id: transactionId },
@@ -38,11 +39,20 @@ export async function executeAtomicTransfer(
     return transaction;
   }
 
-  if (transaction.status !== "OTP_REQUIRED") {
+  if (transaction.status !== requiredStatus) {
     throw new PaymentError(
       409,
       "Transaction cannot be completed."
     );
+  }
+
+  // Only a risk review that has been claimed and marked safe in this
+  // same database transaction can release a flagged payment.
+  if (requiredStatus === "FLAGGED") {
+    const flag = await tx.riskFlag.findUnique({ where: { transactionId } });
+    if (!flag || flag.status !== "SAFE" || !flag.reviewedAt) {
+      throw new PaymentError(409, "Risk approval is required.");
+    }
   }
 
   const {
@@ -190,19 +200,19 @@ export interface PaymentResponse {
   body: Prisma.InputJsonObject;
 }
 
-// A 202 receipt is provisional. Resolve its current state on either replay path.
+// OTP and flagged receipts are provisional. Resolve their current state on either replay path.
 async function replayPayment(
   db: DatabaseTransaction,
   existing: { response: Prisma.JsonValue; statusCode: number | null }
 ): Promise<PaymentResponse> {
   const body = existing.response as Prisma.InputJsonObject | null;
   if (!body) throw new PaymentError(409, "Missing payment receipt.");
-  if (body.status !== "OTP_REQUIRED") {
+  if (body.status !== "OTP_REQUIRED" && body.status !== "FLAGGED") {
     return { statusCode: existing.statusCode ?? 200, body };
   }
   const id = body.transactionId;
   if (typeof id !== "string") throw new PaymentError(409, "Missing transaction ID.");
-  const payment = await db.transaction.findUnique({ where: { id } });
+  const payment = await db.transaction.findUnique({ where: { id }, include: { riskFlag: true } });
   if (!payment) throw new PaymentError(404, "Transaction not found.");
   if (payment.status === "COMPLETED") {
     return {
@@ -212,10 +222,21 @@ async function replayPayment(
         message: "Transaction already completed.",
         senderId: payment.senderId, receiverId: payment.receiverId,
         amount: payment.amount.toFixed(2), riskScore: payment.riskScore,
-        riskLevel: "MEDIUM", reasons: payment.riskReasons,
+        riskLevel: body.status === "FLAGGED" ? "HIGH" : "MEDIUM", reasons: payment.riskReasons,
+        ...(payment.riskFlag ? { reviewStatus: payment.riskFlag.status } : {}),
         auditHash: payment.auditHash, createdAt: payment.createdAt.toISOString(),
       },
     };
+  }
+  if (body.status === "FLAGGED") {
+    if (payment.status !== "FLAGGED") throw new PaymentError(409, "Unexpected reviewed payment status.");
+    const reviewStatus = payment.riskFlag?.status ?? "PENDING";
+    return { statusCode: 403, body: {
+      ...body, success: false, status: "FLAGGED", reviewStatus,
+      message: reviewStatus === "FRAUD" ? "Fraud confirmed. Transfer rejected; no funds moved."
+        : reviewStatus === "SAFE" ? "Previously marked safe; no funds were released."
+        : "Transfer blocked pending operator review. No funds have moved.",
+    } };
   }
   if (payment.status === "FAILED" && payment.otpAttempts >= 3) {
     return { statusCode: 429, body: {
@@ -333,3 +354,4 @@ export async function withIdempotency(
     throw error;
   }
 }
+// new work

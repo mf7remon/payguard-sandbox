@@ -8,6 +8,7 @@ export interface RiskInput {
   deviceId: string;
   ipAddress: string;
   timestamp?: Date;
+  signalMode?: "CUSTOMER_SESSION" | "SIMULATED";
 }
 
 export interface RiskResult {
@@ -74,7 +75,11 @@ export async function evaluateRisk(
     select: { id: true },
   });
 
-  const knownIp = await tx.transaction.findFirst({
+  // Customer flow has an authenticated sign-in marker, not a verified network
+  // address or persistent hardware fingerprint. Never trust forwarded IP fields
+  // supplied by the client. Operators retain explicit device/IP simulation.
+  const isCustomerSession = input.signalMode === "CUSTOMER_SESSION";
+  const knownIp = isCustomerSession ? null : await tx.transaction.findFirst({
     where: {
       senderId: input.senderId,
       ipAddress: input.ipAddress,
@@ -83,10 +88,12 @@ export async function evaluateRisk(
     select: { id: true },
   });
 
-  if (!knownDevice || !knownIp) {
+  if (!knownDevice || (!isCustomerSession && !knownIp)) {
     score += 25;
     reasons.push(
-      "Transaction initiated from an unrecognized device or IP address."
+      isCustomerSession
+        ? "Transaction initiated from an unrecognized sign-in session."
+        : "Transaction initiated from an unrecognized device or IP address."
     );
   }
 
